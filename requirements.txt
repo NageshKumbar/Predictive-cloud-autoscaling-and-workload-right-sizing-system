@@ -1,0 +1,15 @@
+# Pinned, mutually compatible versions (verified on CPython 3.12, 3.13 and 3.15).
+# PyTorch CPU wheels live on the PyTorch index; the extra index lets `pip install -r` find them
+# (on macOS the regular PyPI wheel is used).
+--extra-index-url https://download.pytorch.org/whl/cpu
+
+torch==2.15.0
+numpy==2.5.5
+pandas==3.1.1
+scikit-learn==1.9.1
+fastapi==0.165.0
+uvicorn==0.54.0
+pydantic==2.14.4
+kubernetes==37.0.3
+prometheus-client==0.26.0
+httpx==0.28.1

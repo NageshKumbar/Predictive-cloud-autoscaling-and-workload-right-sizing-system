@@ -1,0 +1,9 @@
+__pycache__/
+*.pyc
+.venv/
+venv/
+.pytest_cache/
+data_pipeline/historical_telemetry.csv
+ml_engine/artifacts/*.pt
+ml_engine/artifacts/*.tmp
+ml_engine/artifacts/training_report.json

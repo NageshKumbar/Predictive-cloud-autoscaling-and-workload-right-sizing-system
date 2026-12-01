@@ -1,0 +1,482 @@
+<!doctype html>
+<html lang="en" class="dark">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Predictive Autoscaler · Control Plane</title>
+  <script src="https://cdn.tailwindcss.com"></script>
+  <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.3/dist/chart.umd.min.js"></script>
+  <style>
+    :root {
+      color-scheme: dark;
+      --surface-0: #0f1012;
+      --surface-1: #191919;
+      --surface-2: #222326;
+      --border: #2e3035;
+      --text-primary: #efefef;
+      --text-secondary: #9c9c9c;
+      --grid: rgba(255, 255, 255, 0.06);
+      /* categorical slots (validated dark steps) */
+      --series-1: #338ced; /* blue  : actual RPS / proactive */
+      --series-2: #e76624; /* orange: P90 forecast / reactive */
+      --series-ref: #8a8a8a; /* neutral reference line */
+      /* status (always paired with icon + label) */
+      --good: #0aac23;
+      --warning: #fbb315;
+      --serious: #f18a59;
+      --critical: #dc3c3d;
+    }
+    body { background: var(--surface-0); color: var(--text-primary); font-feature-settings: "tnum" 1; }
+    .card { background: var(--surface-1); border: 1px solid var(--border); border-radius: 12px; }
+    .muted { color: var(--text-secondary); }
+    .btn { border: 1px solid var(--border); background: var(--surface-2); border-radius: 8px; padding: 0.45rem 0.85rem;
+           font-size: 0.85rem; font-weight: 500; transition: background .15s, border-color .15s; white-space: nowrap; }
+    .btn:hover:not(:disabled) { background: #2b2d31; border-color: #44474d; }
+    .btn:disabled { opacity: .5; cursor: not-allowed; }
+    .btn-primary { background: #1b64be; border-color: #1b64be; }
+    .btn-primary:hover:not(:disabled) { background: #2370cd; border-color: #2370cd; }
+    .btn-danger { border-color: #7a2a2a; }
+    .btn-danger:hover:not(:disabled) { background: #3a1c1c; }
+    .kpi-value { font-size: 2rem; line-height: 2.4rem; font-weight: 650; letter-spacing: -0.02em; }
+    .swatch { display: inline-block; width: 14px; height: 3px; border-radius: 2px; vertical-align: middle; }
+    .swatch-dash { background: repeating-linear-gradient(90deg, var(--series-ref) 0 4px, transparent 4px 7px); }
+    table th { font-weight: 500; color: var(--text-secondary); text-align: left; }
+    .bar { height: 6px; border-radius: 3px; background: var(--surface-2); overflow: hidden; }
+    .bar > span { display: block; height: 100%; border-radius: 3px; }
+    .chip { display: inline-flex; align-items: center; gap: .35rem; border-radius: 999px; padding: .1rem .55rem;
+            font-size: .72rem; font-weight: 600; border: 1px solid var(--border); background: var(--surface-2); }
+    .log-line { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: .74rem; }
+    .chart-box { position: relative; height: 290px; }
+  </style>
+</head>
+<body class="min-h-screen">
+<div class="max-w-[1500px] mx-auto px-5 py-5 space-y-4">
+
+  <!-- Header -->
+  <header class="flex flex-wrap items-center justify-between gap-3">
+    <div>
+      <h1 class="text-xl font-semibold tracking-tight">Predictive Cloud Autoscaling &amp; Workload Right-Sizing</h1>
+      <p class="muted text-sm">PatchTST forecasts · proactive vs. reactive HPA digital twin · FFD node consolidation</p>
+    </div>
+    <div class="flex flex-wrap items-center gap-2 text-sm">
+      <span id="modeChip" class="chip">—</span>
+      <span id="modelChip" class="chip">model —</span>
+      <span id="eventChip" class="chip hidden"></span>
+      <span class="chip"><span class="muted font-normal">sim time</span> <span id="simTime">—</span></span>
+      <span id="connChip" class="chip">connecting…</span>
+    </div>
+  </header>
+
+  <!-- Controls -->
+  <section class="card p-3 flex flex-wrap items-center gap-2" aria-label="Simulation controls">
+    <button id="btnPlay" class="btn btn-primary">▶ Play</button>
+    <label class="text-sm muted flex items-center gap-1">speed
+      <select id="speed" class="btn !py-1">
+        <option value="1000">1 min / 1 s</option>
+        <option value="400" selected>1 min / 0.4 s</option>
+        <option value="150">1 min / 0.15 s</option>
+      </select>
+    </label>
+    <button id="btnStep" class="btn">+1 min</button>
+    <button id="btnStep10" class="btn">+10 min</button>
+    <button id="btnStep60" class="btn">+60 min</button>
+    <span class="w-px h-6 bg-neutral-700 mx-1"></span>
+    <button id="btnSpike" class="btn">⚡ Inject 5x Flash Spike</button>
+    <button id="btnTrough" class="btn">🌙 Simulate Overnight Trough</button>
+    <button id="btnReset" class="btn btn-danger">↺ Reset Simulation</button>
+    <span class="w-px h-6 bg-neutral-700 mx-1"></span>
+    <button id="btnTrain" class="btn">Train model</button>
+    <span id="trainStatus" class="text-xs muted"></span>
+  </section>
+
+  <!-- KPI cards -->
+  <section class="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-4" aria-label="Key performance indicators">
+    <div class="card p-4">
+      <div class="text-sm muted">Cold-Start Dropped Requests Prevented</div>
+      <div id="kpiDropped" class="kpi-value mt-1">—</div>
+      <div class="text-xs muted mt-1">reactive <span id="kpiDropR" class="text-neutral-200">—</span> · proactive <span id="kpiDropP" class="text-neutral-200">—</span></div>
+    </div>
+    <div class="card p-4">
+      <div class="text-sm muted">Cloud Cost Savings (cumulative)</div>
+      <div id="kpiSavings" class="kpi-value mt-1">—</div>
+      <div class="text-xs muted mt-1"><span id="kpiCostNow">—</span> vs baseline <span id="kpiCostBase">—</span> · <span id="kpiAnnual">—</span>/yr</div>
+    </div>
+    <div class="card p-4">
+      <div class="text-sm muted">Inference Latency</div>
+      <div id="kpiLatency" class="kpi-value mt-1">—</div>
+      <div class="text-xs muted mt-1" id="kpiLatencyNote">budget &lt; 50 ms</div>
+    </div>
+    <div class="card p-4">
+      <div class="text-sm muted">Active Nodes Consolidated</div>
+      <div id="kpiNodes" class="kpi-value mt-1">—</div>
+      <div class="text-xs muted mt-1"><span id="kpiActiveNodes">—</span> active nodes · <span id="kpiPlanDrains">—</span> pending drains</div>
+    </div>
+  </section>
+
+  <!-- Secondary strip -->
+  <section class="grid grid-cols-1 lg:grid-cols-3 gap-4">
+    <div class="card p-4 text-sm">
+      <div class="muted mb-2">SLA-violation minutes (any dropped request)</div>
+      <div class="flex gap-6">
+        <div><span class="swatch" style="background:var(--series-2)"></span> Reactive <b id="slaR" class="ml-1">—</b></div>
+        <div><span class="swatch" style="background:var(--series-1)"></span> Proactive <b id="slaP" class="ml-1">—</b></div>
+      </div>
+      <div class="muted mt-3 mb-2">Idle pod-minutes (over-provisioning)</div>
+      <div class="flex gap-6">
+        <div><span class="swatch" style="background:var(--series-2)"></span> Reactive <b id="idleR" class="ml-1">—</b></div>
+        <div><span class="swatch" style="background:var(--series-1)"></span> Proactive <b id="idleP" class="ml-1">—</b></div>
+      </div>
+    </div>
+    <div class="card p-4 text-sm lg:col-span-2">
+      <div class="flex items-center justify-between mb-2">
+        <div class="muted">Latest proactive decision</div>
+        <span id="decisionChip" class="chip">—</span>
+      </div>
+      <div id="decisionReason" class="text-neutral-200">—</div>
+      <div class="grid grid-cols-2 md:grid-cols-5 gap-3 mt-3 text-xs">
+        <div><div class="muted">current RPS</div><div id="dCur" class="text-base">—</div></div>
+        <div><div class="muted">P50 RPS (max t+5/t+10)</div><div id="dP50" class="text-base">—</div></div>
+        <div><div class="muted">P90 RPS (max t+5/t+10)</div><div id="dP90" class="text-base">—</div></div>
+        <div><div class="muted">minReplicas</div><div id="dMin" class="text-base">—</div></div>
+        <div><div class="muted">scale-down cooldown</div><div id="dCool" class="text-base">—</div></div>
+      </div>
+    </div>
+  </section>
+
+  <!-- Charts -->
+  <section class="grid grid-cols-1 xl:grid-cols-2 gap-4">
+    <figure class="card p-4">
+      <figcaption class="flex flex-wrap items-baseline justify-between gap-2 mb-2">
+        <div>
+          <div class="font-medium">Actual RPS vs. Predicted P90 RPS</div>
+          <div class="text-xs muted">P90 line = the t+5 forecast made 5 minutes earlier for that minute</div>
+        </div>
+        <div class="text-xs flex gap-4">
+          <span><span class="swatch" style="background:var(--series-1)"></span> Actual RPS</span>
+          <span><span class="swatch" style="background:var(--series-2)"></span> Predicted P90 RPS</span>
+          <span><span class="swatch swatch-dash"></span> Capacity (proactive)</span>
+        </div>
+      </figcaption>
+      <div class="chart-box"><canvas id="rpsChart" role="img" aria-label="Line chart of actual requests per second against the P90 forecast"></canvas></div>
+    </figure>
+    <figure class="card p-4">
+      <figcaption class="flex flex-wrap items-baseline justify-between gap-2 mb-2">
+        <div>
+          <div class="font-medium">Reactive Ready Pods vs. Proactive Ready Pods</div>
+          <div class="text-xs muted">45 s cold start · needed = ceil(RPS / 50)</div>
+        </div>
+        <div class="text-xs flex gap-4">
+          <span><span class="swatch" style="background:var(--series-2)"></span> Reactive HPA</span>
+          <span><span class="swatch" style="background:var(--series-1)"></span> Proactive (PatchTST)</span>
+          <span><span class="swatch swatch-dash"></span> Pods needed</span>
+        </div>
+      </figcaption>
+      <div class="chart-box"><canvas id="podChart" role="img" aria-label="Step chart of ready pods for reactive and proactive autoscalers"></canvas></div>
+    </figure>
+  </section>
+
+  <!-- Consolidation -->
+  <section class="card p-4">
+    <div class="flex flex-wrap items-start justify-between gap-3 mb-3">
+      <div>
+        <div class="font-medium">Node Bin-Packing &amp; Consolidation</div>
+        <div class="text-xs muted" id="planRules">—</div>
+      </div>
+      <div class="grid grid-cols-2 md:grid-cols-4 gap-4 text-sm">
+        <div><div class="text-xs muted">cluster $/hr</div><div id="planCost" class="font-semibold">—</div></div>
+        <div><div class="text-xs muted">plan saves $/hr</div><div id="planSaveHr" class="font-semibold">—</div></div>
+        <div><div class="text-xs muted">plan saves / yr</div><div id="planSaveYr" class="font-semibold">—</div></div>
+        <div><div class="text-xs muted">plan reduction</div><div id="planSavePct" class="font-semibold">—</div></div>
+      </div>
+    </div>
+    <div class="overflow-x-auto">
+      <table class="w-full text-sm">
+        <thead>
+          <tr class="border-b border-neutral-800">
+            <th class="py-2 pr-3">Node</th>
+            <th class="py-2 pr-3">Type</th>
+            <th class="py-2 pr-3">Status</th>
+            <th class="py-2 pr-3 w-40">CPU 15m avg</th>
+            <th class="py-2 pr-3 w-40">Mem 15m avg</th>
+            <th class="py-2 pr-3">Requests (CPU / Mem)</th>
+            <th class="py-2 pr-3 text-right">Pods</th>
+            <th class="py-2 pr-3 text-right">$/hr</th>
+            <th class="py-2">Consolidation action</th>
+          </tr>
+        </thead>
+        <tbody id="nodeTable"></tbody>
+      </table>
+    </div>
+  </section>
+
+  <section class="grid grid-cols-1 lg:grid-cols-2 gap-4">
+    <div class="card p-4">
+      <div class="font-medium mb-2">Pending pod moves</div>
+      <div id="moves" class="text-xs space-y-1 max-h-56 overflow-y-auto muted">—</div>
+    </div>
+    <div class="card p-4">
+      <div class="font-medium mb-2">Control-plane event log</div>
+      <div id="log" class="space-y-1 max-h-56 overflow-y-auto muted"></div>
+    </div>
+  </section>
+
+  <footer class="text-xs muted pt-2 pb-6">
+    API: <code>/simulation/step</code>, <code>/simulation/inject-spike</code>, <code>/forecast</code>,
+    <code>/consolidation-plan</code>, <code>/metrics</code> · <a class="underline" href="docs" id="docsLink">OpenAPI docs</a>
+  </footer>
+</div>
+
+<script>
+(() => {
+  "use strict";
+  const API = location.protocol.startsWith("http") ? "" : "http://localhost:8000";
+  document.getElementById("docsLink").href = API + "/docs";
+  const MAX_POINTS = 180;
+  const css = (v) => getComputedStyle(document.documentElement).getPropertyValue(v).trim();
+  const C = {
+    s1: css("--series-1"), s2: css("--series-2"), ref: css("--series-ref"), grid: css("--grid"),
+    text: css("--text-secondary"), good: css("--good"), warning: css("--warning"),
+    serious: css("--serious"), critical: css("--critical"),
+  };
+  const $ = (id) => document.getElementById(id);
+  const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+  const fmt = (n, d = 0) => (n == null || Number.isNaN(n) ? "—" : Number(n).toLocaleString(undefined, { minimumFractionDigits: d, maximumFractionDigits: d }));
+  const money = (n, d = 2) => (n == null ? "—" : "$" + fmt(n, d));
+  const hhmm = (iso) => { const t = new Date(iso); return isNaN(t) ? iso : iso.slice(11, 16); };
+
+  async function api(path, opts = {}) {
+    const r = await fetch(API + path, { headers: { "Content-Type": "application/json" }, ...opts });
+    if (!r.ok) throw new Error(`${r.status} ${await r.text()}`);
+    return r.json();
+  }
+
+  // ------------------------------------------------------------------ charts
+  Chart.defaults.color = C.text;
+  Chart.defaults.font.family = "ui-sans-serif, system-ui, -apple-system, Segoe UI, Roboto, sans-serif";
+  Chart.defaults.font.size = 11;
+  const baseOpts = (yTitle) => ({
+    responsive: true, maintainAspectRatio: false, animation: false, normalized: true,
+    interaction: { mode: "index", intersect: false },
+    plugins: {
+      legend: { display: false },
+      tooltip: {
+        backgroundColor: "#111214", borderColor: "#33363b", borderWidth: 1, padding: 10,
+        titleColor: "#efefef", bodyColor: "#d6d6d6", boxWidth: 10, boxHeight: 3, usePointStyle: false,
+        callbacks: { label: (ctx) => ` ${ctx.dataset.label}: ${ctx.parsed.y == null ? "—" : fmt(ctx.parsed.y, ctx.dataset.decimals ?? 0)}` },
+      },
+    },
+    scales: {
+      x: { grid: { display: false }, ticks: { maxTicksLimit: 10, maxRotation: 0 }, border: { color: "#33363b" } },
+      y: { beginAtZero: true, grid: { color: C.grid }, border: { display: false },
+           title: { display: true, text: yTitle, color: C.text } },
+    },
+    elements: { point: { radius: 0, hoverRadius: 5, hitRadius: 8 } },
+  });
+  // Vertical crosshair on hover.
+  const crosshair = {
+    id: "crosshair",
+    afterDatasetsDraw(chart) {
+      const a = chart.tooltip?.getActiveElements?.() || [];
+      if (!a.length) return;
+      const x = a[0].element.x, { top, bottom } = chart.chartArea, ctx = chart.ctx;
+      ctx.save(); ctx.strokeStyle = "rgba(255,255,255,0.25)"; ctx.lineWidth = 1;
+      ctx.beginPath(); ctx.moveTo(x, top); ctx.lineTo(x, bottom); ctx.stroke(); ctx.restore();
+    },
+  };
+  const rpsChart = new Chart($("rpsChart"), {
+    type: "line",
+    data: { labels: [], datasets: [
+      { label: "Actual RPS", data: [], borderColor: C.s1, backgroundColor: C.s1, borderWidth: 2, tension: 0.2, decimals: 0 },
+      { label: "Predicted P90 RPS", data: [], borderColor: C.s2, backgroundColor: C.s2, borderWidth: 2, tension: 0.2, spanGaps: true, decimals: 0 },
+      { label: "Proactive capacity", data: [], borderColor: C.ref, borderWidth: 1.5, borderDash: [4, 3], stepped: "before", decimals: 0 },
+    ] },
+    options: baseOpts("requests / second"),
+    plugins: [crosshair],
+  });
+  const podChart = new Chart($("podChart"), {
+    type: "line",
+    data: { labels: [], datasets: [
+      { label: "Reactive ready pods", data: [], borderColor: C.s2, backgroundColor: C.s2, borderWidth: 2, stepped: "before" },
+      { label: "Proactive ready pods", data: [], borderColor: C.s1, backgroundColor: C.s1, borderWidth: 2, stepped: "before" },
+      { label: "Pods needed", data: [], borderColor: C.ref, borderWidth: 1.5, borderDash: [4, 3], stepped: "before" },
+    ] },
+    options: baseOpts("ready pods"),
+    plugins: [crosshair],
+  });
+
+  function pushPoint(p, redraw = true) {
+    const label = hhmm(p.sim_time);
+    rpsChart.data.labels.push(label);
+    rpsChart.data.datasets[0].data.push(p.actual_rps);
+    rpsChart.data.datasets[1].data.push(p.predicted_p90_rps_for_now);
+    rpsChart.data.datasets[2].data.push(p.proactive_ready_pods * 50);
+    podChart.data.labels.push(label);
+    podChart.data.datasets[0].data.push(p.reactive_ready_pods);
+    podChart.data.datasets[1].data.push(p.proactive_ready_pods);
+    podChart.data.datasets[2].data.push(p.required_pods);
+    for (const ch of [rpsChart, podChart]) {
+      while (ch.data.labels.length > MAX_POINTS) { ch.data.labels.shift(); ch.data.datasets.forEach((d) => d.data.shift()); }
+    }
+    if (redraw) { rpsChart.update("none"); podChart.update("none"); }
+  }
+  function loadHistory(history) {
+    for (const ch of [rpsChart, podChart]) { ch.data.labels = []; ch.data.datasets.forEach((d) => (d.data = [])); }
+    history.slice(-MAX_POINTS).forEach((p) => pushPoint(p, false));
+    rpsChart.update("none"); podChart.update("none");
+  }
+
+  // ------------------------------------------------------------------ rendering
+  const ACTION_STYLE = {
+    drain: { color: C.serious, icon: "⇣", label: "Cordon & drain" },
+    blocked: { color: C.critical, icon: "⛔", label: "Blocked" },
+    target: { color: C.good, icon: "⇡", label: "Receives pods" },
+    keep: { color: C.text, icon: "●", label: "Keep" },
+    removed: { color: "#666", icon: "✕", label: "Terminated" },
+  };
+  function utilBar(pct, ceiling, under) {
+    const color = pct >= ceiling ? C.critical : pct < under ? C.s1 : "#7d8590";
+    return `<div class="flex items-center gap-2"><div class="bar flex-1"><span style="width:${Math.min(100, pct)}%;background:${color}"></span></div><span class="w-12 text-right">${fmt(pct, 1)}%</span></div>`;
+  }
+  function render(s) {
+    const k = s.kpis, d = s.decision, plan = s.consolidation;
+    $("simTime").textContent = new Date(s.sim_time).toLocaleString(undefined, { weekday: "short", hour: "2-digit", minute: "2-digit" });
+    $("modelChip").innerHTML = s.forecast.model_source === "patchtst"
+      ? `<span style="color:${C.good}">●</span> PatchTST`
+      : `<span style="color:${C.warning}">▲</span> heuristic fallback (untrained)`;
+    const ev = s.active_event;
+    $("eventChip").classList.toggle("hidden", !ev);
+    if (ev) $("eventChip").innerHTML = ev.kind === "flash_surge"
+      ? `<span style="color:${C.serious}">⚡</span> ${fmt(ev.magnitude, 1)}x flash surge active`
+      : `<span style="color:${C.s1}">🌙</span> traffic trough active`;
+
+    $("kpiDropped").textContent = fmt(k.dropped_requests_prevented);
+    $("kpiDropR").textContent = fmt(k.reactive_dropped_requests);
+    $("kpiDropP").textContent = fmt(k.proactive_dropped_requests);
+    $("kpiSavings").textContent = fmt(k.cost_savings_pct, 1) + "%";
+    $("kpiCostNow").textContent = money(k.current_hourly_cost_usd, 3) + "/hr";
+    $("kpiCostBase").textContent = money(k.baseline_hourly_cost_usd, 3) + "/hr";
+    $("kpiAnnual").textContent = money(k.annualized_savings_usd, 0);
+    $("kpiLatency").textContent = fmt(k.inference_latency_ms, 2) + " ms";
+    const lat = k.inference_latency_ms;
+    $("kpiLatencyNote").innerHTML = lat < 50
+      ? `<span style="color:${C.good}">✓</span> within 50 ms budget`
+      : `<span style="color:${C.critical}">✕</span> over 50 ms budget`;
+    $("kpiNodes").textContent = fmt(k.nodes_consolidated);
+    $("kpiActiveNodes").textContent = fmt(plan.active_node_count);
+    $("kpiPlanDrains").textContent = plan.executed ? "0" : fmt(plan.nodes_to_drain.length);
+
+    $("slaR").textContent = fmt(k.reactive_sla_violation_minutes);
+    $("slaP").textContent = fmt(k.proactive_sla_violation_minutes);
+    $("idleR").textContent = fmt(k.reactive_idle_pod_minutes, 1);
+    $("idleP").textContent = fmt(k.proactive_idle_pod_minutes, 1);
+
+    const chipColor = d.action === "scale_up" ? C.serious : d.action === "scale_down" ? C.s1 : C.text;
+    const chipIcon = d.action === "scale_up" ? "▲" : d.action === "scale_down" ? "▼" : "■";
+    $("decisionChip").innerHTML = `<span style="color:${chipColor}">${chipIcon}</span> ${d.action.replace("_", " ")} → ${d.desired_replicas}`;
+    $("decisionReason").textContent = d.reason;
+    $("dCur").textContent = fmt(d.current_rps);
+    $("dP50").textContent = fmt(d.predicted_rps_p50);
+    $("dP90").textContent = fmt(d.predicted_rps_p90);
+    $("dMin").textContent = `${s.proactive.min_replicas} (ready ${s.proactive.ready_pods}, booting ${s.proactive.booting_pods})`;
+    $("dCool").textContent = d.cooldown_remaining_s > 0 ? `${fmt(d.cooldown_remaining_s)} s` : "ready";
+
+    $("planRules").textContent = `candidates: 15-min avg CPU & memory < ${plan.underutilization_threshold_pct}% · `
+      + `targets must stay ≤ ${plan.utilization_ceiling_pct}% · PDB-checked · forecast reserve ${plan.forecast_reserved_pods} pod(s)`
+      + (plan.executed ? " · plan executed this step" : "");
+    $("planCost").textContent = money(plan.current_hourly_cost_usd, 3);
+    $("planSaveHr").textContent = money(plan.hourly_savings_usd, 3);
+    $("planSaveYr").textContent = money(plan.annual_savings_usd, 0);
+    $("planSavePct").textContent = fmt(plan.savings_pct, 1) + "%";
+
+    $("nodeTable").innerHTML = s.nodes.map((n) => {
+      const st = ACTION_STYLE[n.plan_action] || ACTION_STYLE.keep;
+      const dim = n.status === "terminated" ? "opacity-50" : "";
+      const gpu = n.gpu_allocatable ? ` · GPU ${n.gpu_requested}/${n.gpu_allocatable}` : "";
+      return `<tr class="border-b border-neutral-900 ${dim}">
+        <td class="py-2 pr-3 font-medium">${esc(n.name)}</td>
+        <td class="py-2 pr-3 muted">${esc(n.instance_type)}</td>
+        <td class="py-2 pr-3">${esc(n.status)}${n.underutilized ? ` <span class="chip" title="below consolidation threshold">underutilized</span>` : ""}</td>
+        <td class="py-2 pr-3">${n.status === "terminated" ? "—" : utilBar(n.cpu_util_15m_pct, plan.utilization_ceiling_pct, plan.underutilization_threshold_pct)}</td>
+        <td class="py-2 pr-3">${n.status === "terminated" ? "—" : utilBar(n.mem_util_15m_pct, plan.utilization_ceiling_pct, plan.underutilization_threshold_pct)}</td>
+        <td class="py-2 pr-3 muted">${fmt(n.cpu_requested_m)}m / ${fmt(n.mem_requested_mi)}Mi${gpu}</td>
+        <td class="py-2 pr-3 text-right">${n.pod_count}</td>
+        <td class="py-2 pr-3 text-right">${n.status === "terminated" ? "<s>" + money(n.hourly_cost_usd, 3) + "</s>" : money(n.hourly_cost_usd, 3)}</td>
+        <td class="py-2"><span style="color:${st.color}">${st.icon}</span> ${st.label}${n.plan_note ? ` <span class="muted text-xs">— ${esc(n.plan_note)}</span>` : ""}</td>
+      </tr>`;
+    }).join("");
+
+    const moves = plan.nodes_to_drain.flatMap((a) => a.pod_moves.map((m) =>
+      `<div>${plan.executed ? "✓" : "→"} <span class="text-neutral-200">${esc(m.namespace)}/${esc(m.pod)}</span> ${esc(m.from_node)} ⇒ ${esc(m.to_node)} <span class="muted">(${fmt(m.cpu_request_m)}m, ${fmt(m.mem_request_mi)}Mi)</span></div>`));
+    const blocked = plan.blocked.map((b) => `<div><span style="color:${C.critical}">⛔</span> <span class="text-neutral-200">${esc(b.node)}</span>: ${esc(b.reason)}</div>`);
+    $("moves").innerHTML = (moves.concat(blocked).join("")) || "No drain candidates right now.";
+    $("log").innerHTML = s.log.slice().reverse().map((l) => `<div class="log-line">${esc(l)}</div>`).join("");
+  }
+
+  // ------------------------------------------------------------------ actions
+  let playing = false, busy = false, timer = null;
+  function setConn(ok, msg) {
+    $("connChip").innerHTML = ok ? `<span style="color:${C.good}">●</span> connected` : `<span style="color:${C.critical}">●</span> ${esc(msg || "offline")}`;
+  }
+  async function step(n = 1) {
+    if (busy) return; busy = true;
+    try {
+      const s = await api(`/simulation/step?steps=${n}`, { method: "POST" });
+      if (n === 1) { pushPoint(s.chart_point); render(s); }
+      else { const st = await api("/simulation/state"); loadHistory(st.history); render(st.current); }
+      setConn(true);
+    } catch (e) { setConn(false, "step failed"); console.error(e); stopPlay(); }
+    finally { busy = false; }
+  }
+  function loop() { if (!playing) return; step(1).finally(() => { timer = setTimeout(loop, Number($("speed").value)); }); }
+  function startPlay() { playing = true; $("btnPlay").textContent = "❚❚ Pause"; loop(); }
+  function stopPlay() { playing = false; clearTimeout(timer); $("btnPlay").textContent = "▶ Play"; }
+  $("btnPlay").onclick = () => (playing ? stopPlay() : startPlay());
+  $("btnStep").onclick = () => step(1);
+  $("btnStep10").onclick = () => step(10);
+  $("btnStep60").onclick = () => step(60);
+  $("btnSpike").onclick = async () => {
+    try { const r = await api("/simulation/inject-spike", { method: "POST", body: JSON.stringify({ kind: "flash_surge", magnitude: 5.0 }) });
+      flash(r.message); if (!playing) startPlay(); } catch (e) { flash("inject failed: " + e.message); }
+  };
+  $("btnTrough").onclick = async () => {
+    try { const r = await api("/simulation/inject-spike", { method: "POST", body: JSON.stringify({ kind: "overnight_drop", magnitude: 0.8 }) });
+      flash(r.message); if (!playing) startPlay(); } catch (e) { flash("inject failed: " + e.message); }
+  };
+  $("btnReset").onclick = async () => {
+    stopPlay();
+    try { await api("/simulation/reset", { method: "POST" }); const st = await api("/simulation/state"); loadHistory(st.history); render(st.current); flash("simulation reset"); }
+    catch (e) { flash("reset failed: " + e.message); }
+  };
+  $("btnTrain").onclick = async () => {
+    try { await api("/model/train", { method: "POST", body: JSON.stringify({ epochs: 25 }) }); pollTraining(); }
+    catch (e) { flash("training request failed: " + e.message); }
+  };
+  function flash(msg) { $("trainStatus").textContent = msg; }
+
+  let trainPoll = null;
+  async function pollTraining() {
+    clearTimeout(trainPoll);
+    try {
+      const m = await api("/model/status");
+      const t = m.training;
+      $("btnTrain").disabled = t.state === "running";
+      if (t.state === "running") { flash(`training… ${t.message}`); trainPoll = setTimeout(pollTraining, 2000); }
+      else if (t.state !== "idle") flash(`training ${t.state}: ${t.message}`);
+    } catch (e) { console.error(e); }
+  }
+
+  async function init() {
+    try {
+      const [h, st] = await Promise.all([api("/health"), api("/simulation/state")]);
+      $("modeChip").innerHTML = h.dry_run
+        ? `<span style="color:${C.s1}">●</span> DRY_RUN (digital twin)`
+        : `<span style="color:${C.serious}">●</span> LIVE cluster`;
+      loadHistory(st.history); render(st.current); setConn(true);
+      pollTraining();
+    } catch (e) { setConn(false, "API unreachable"); console.error(e); setTimeout(init, 3000); }
+  }
+  init();
+})();
+</script>
+</body>
+</html>

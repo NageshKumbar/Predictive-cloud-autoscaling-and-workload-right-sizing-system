@@ -1,0 +1,54 @@
+# Target workload HPA. The predictive control plane raises/lowers spec.minReplicas ahead of
+# forecast demand; this HPA keeps scaling above that floor on CPU as a reactive safety net.
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: web-api
+  namespace: production
+  labels:
+    app: web-api
+    app.kubernetes.io/managed-by: predictive-autoscaler
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: web-api
+  minReplicas: 2   # owned by the predictive autoscaler at runtime
+  maxReplicas: 50
+  metrics:
+    - type: Resource
+      resource:
+        name: cpu
+        target:
+          type: Utilization
+          averageUtilization: 80
+  behavior:
+    scaleUp:
+      stabilizationWindowSeconds: 0
+      selectPolicy: Max
+      policies:
+        - type: Percent
+          value: 100
+          periodSeconds: 15
+        - type: Pods
+          value: 4
+          periodSeconds: 15
+    scaleDown:
+      stabilizationWindowSeconds: 300
+      selectPolicy: Min
+      policies:
+        - type: Percent
+          value: 50
+          periodSeconds: 60
+---
+# Keeps at least 75% of web-api serving during node drains initiated by the consolidator.
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: web-api-pdb
+  namespace: production
+spec:
+  maxUnavailable: 25%
+  selector:
+    matchLabels:
+      app: web-api

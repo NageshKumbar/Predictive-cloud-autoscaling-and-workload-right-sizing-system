@@ -1,0 +1,130 @@
+# Predictive control plane (DRY_RUN=false -> patches the target HPA and drains nodes).
+# Apply after rbac.yaml:  kubectl apply -f k8s_manifests/
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: predictive-autoscaler-config
+  namespace: autoscaler-system
+data:
+  DRY_RUN: "false"
+  TARGET_NAMESPACE: "production"
+  TARGET_DEPLOYMENT: "web-api"
+  TARGET_HPA: "web-api"
+  POD_CAPACITY_RPS: "50"
+  MIN_REPLICAS: "2"
+  MAX_REPLICAS: "50"
+  POD_WARMUP_SECONDS: "45"
+  SCALE_DOWN_COOLDOWN_SECONDS: "300"
+  UTILIZATION_CEILING_PCT: "75"
+  UNDERUTILIZATION_PCT: "30"
+  CONSOLIDATION_WINDOW_MINUTES: "15"
+  CONSOLIDATION_INTERVAL_MINUTES: "10"
+  ENABLE_NODE_DRAIN: "true"
+  LIVE_LOOP_INTERVAL_SECONDS: "60"
+  PROMETHEUS_URL: "http://prometheus-server.monitoring.svc.cluster.local"
+  # Replace with your service's real PromQL (examples in README.md).
+  PROM_QUERY_RPS: 'sum(rate(http_requests_total{namespace="production",app="web-api"}[1m]))'
+  PROM_QUERY_MEMORY: 'avg(container_memory_working_set_bytes{namespace="production",pod=~"web-api-.*",container!=""} / container_spec_memory_limit_bytes{namespace="production",pod=~"web-api-.*",container!=""}) * 100'
+  PROM_QUERY_QUEUE: 'sum(web_api_queue_depth{namespace="production"})'
+  NODE_PRICES_JSON: '{"c6i.xlarge": 0.17, "g5.xlarge": 1.006}'
+  TORCH_THREADS: "2"
+  LOG_LEVEL: "INFO"
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: predictive-autoscaler
+  namespace: autoscaler-system
+  labels:
+    app.kubernetes.io/name: predictive-autoscaler
+spec:
+  # Single writer: two replicas would issue conflicting HPA patches / drains.
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: predictive-autoscaler
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: predictive-autoscaler
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "8000"
+        prometheus.io/path: "/metrics"
+    spec:
+      serviceAccountName: predictive-autoscaler
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: control-plane
+          image: predictive-autoscaler:latest
+          imagePullPolicy: IfNotPresent
+          ports:
+            - name: http
+              containerPort: 8000
+          envFrom:
+            - configMapRef:
+                name: predictive-autoscaler-config
+          resources:
+            requests:
+              cpu: 500m
+              memory: 768Mi
+            limits:
+              cpu: "2"
+              memory: 2Gi
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: http
+            initialDelaySeconds: 10
+            periodSeconds: 10
+            timeoutSeconds: 3
+            failureThreshold: 3
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: http
+            initialDelaySeconds: 30
+            periodSeconds: 20
+            timeoutSeconds: 5
+            failureThreshold: 3
+          startupProbe:
+            httpGet:
+              path: /health
+              port: http
+            periodSeconds: 5
+            failureThreshold: 30
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: false
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: artifacts
+              mountPath: /app/ml_engine/artifacts
+      volumes:
+        # Swap for a PVC (or bake the checkpoint into the image) to persist trained weights.
+        - name: artifacts
+          emptyDir: {}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: predictive-autoscaler
+  namespace: autoscaler-system
+  labels:
+    app.kubernetes.io/name: predictive-autoscaler
+spec:
+  selector:
+    app.kubernetes.io/name: predictive-autoscaler
+  ports:
+    - name: http
+      port: 8000
+      targetPort: http

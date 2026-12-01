@@ -1,0 +1,49 @@
+services:
+  control-plane:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: predictive-autoscaler:latest
+    container_name: control-plane
+    ports:
+      - "8000:8000"
+    environment:
+      DRY_RUN: "true"
+      # Train PatchTST in the background on first boot if no checkpoint exists
+      # (the API serves the heuristic fallback until training finishes, then hot-reloads).
+      AUTO_TRAIN_ON_STARTUP: "true"
+      AUTO_TRAIN_EPOCHS: "25"
+      # >0 advances the digital twin automatically (seconds per simulated minute); 0 = dashboard-driven.
+      SIM_AUTO_STEP_SECONDS: "0"
+      SIM_START: "2026-01-07T05:00:00"
+      SIM_FLASH_PER_DAY: "0.5"
+      TORCH_THREADS: "2"
+      LOG_LEVEL: "INFO"
+    volumes:
+      # Persist trained weights between restarts (named volume -> owned by the non-root app user).
+      - model-artifacts:/app/ml_engine/artifacts
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=4).status == 200 else 1)"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 40s
+    restart: unless-stopped
+
+  prometheus:
+    image: prom/prometheus:v2.55.1
+    container_name: prometheus
+    command:
+      - "--config.file=/etc/prometheus/prometheus.yml"
+      - "--storage.tsdb.retention.time=2d"
+    ports:
+      - "9090:9090"
+    volumes:
+      - ./prometheus.yml:/etc/prometheus/prometheus.yml:ro
+    depends_on:
+      control-plane:
+        condition: service_healthy
+    restart: unless-stopped
+
+volumes:
+  model-artifacts:

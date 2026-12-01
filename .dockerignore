@@ -1,0 +1,12 @@
+.git
+.venv
+venv
+__pycache__
+**/__pycache__
+*.pyc
+.pytest_cache
+data_pipeline/historical_telemetry.csv
+ml_engine/artifacts/
+tests/
+*.md
+!README.md
